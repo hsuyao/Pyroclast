@@ -39,6 +39,9 @@ pub struct Shared {
     settings: Mutex<String>,       // the rest, as a JSON fragment, written when it starts
     cmdline: Mutex<String>,        // the command line it was started with
     started: AtomicU64,            // when it started, in seconds since the epoch
+    pcie_us: AtomicU64,           // how long a copy of an expert takes, in microseconds
+    pcie_bytes: AtomicU64,        // the size of an expert, in bytes
+    pcie_mb_s: AtomicU64,         // what the last request put over the bus, in MB/s
     req_total: AtomicUsize,        // requests served since it started
     req_started: AtomicU64,        // when the request in flight started
     tokens: AtomicU64,
@@ -91,7 +94,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), tune: Mutex::new([0.35, 160.0, 0.0, 3.0, 7.0]), settings: Mutex::new("[]".into()), cmdline: Mutex::new("".into()), started: AtomicU64::new(0), req_total: AtomicUsize::new(0), req_started: AtomicU64::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()), webui: std::env::var("PYROCLAST_WEBUI").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("monitor.html"))).unwrap_or_else(|| std::path::PathBuf::from("monitor.html"))) });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), tune: Mutex::new([0.35, 160.0, 0.0, 3.0, 7.0]), settings: Mutex::new("[]".into()), cmdline: Mutex::new("".into()), started: AtomicU64::new(0), pcie_us: AtomicU64::new(0), pcie_bytes: AtomicU64::new(0), pcie_mb_s: AtomicU64::new(0), req_total: AtomicUsize::new(0), req_started: AtomicU64::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()), webui: std::env::var("PYROCLAST_WEBUI").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("monitor.html"))).unwrap_or_else(|| std::path::PathBuf::from("monitor.html"))) });
         let (tx, jobs) = channel();
         // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
@@ -133,6 +136,10 @@ impl Server {
             *self.shared.settings.lock().unwrap() = parts.join(",");
         }
         self.shared.started.store(now() as u64, SeqCst);
+        // what the bus costs for one expert: the time the copy takes and the size of what
+        // is copied
+        self.shared.pcie_us.store(e.pcie().to_bits(), SeqCst);
+        self.shared.pcie_bytes.store(e.expert_bytes() as u64, SeqCst);
         self.shared.sees.store(eyes.is_some(), SeqCst);
         self.shared.kind.store(kind(tk.family), SeqCst);
         let tk = Arc::new(tk);
@@ -206,6 +213,14 @@ impl Server {
             let r = Report { finish, prompt: job.ids.len(), cached, written: n, drafted: s.guesses.saturating_sub(before.guesses) as usize, accepted: s.right.saturating_sub(before.right) as usize, read_ms, write_ms: first.elapsed().as_secs_f64() * 1000.0 };
             *self.shared.last.lock().unwrap() = r.timings();
             let hit = if s.lookups > before.lookups { Some(1.0 - (s.cold - before.cold) as f64 / (s.lookups - before.lookups) as f64) } else { None };
+            // what this request carried over the bus: the experts that were not in video
+            // memory had to be fetched
+            {
+                let bytes = self.shared.pcie_bytes.load(Relaxed) as f64;
+                let secs = (r.read_ms + r.write_ms) / 1000.0;
+                let mb_s = if secs > 0.0 { (s.cold - before.cold) as f64 * bytes / secs / 1e6 } else { 0.0 };
+                self.shared.pcie_mb_s.store(mb_s.to_bits(), Relaxed);
+            }
             let row = format!("{{\"time\":{:.3},\"finish\":\"{finish}\",\"prompt\":{},\"cached\":{cached},\"written\":{n},\"read_ms\":{:.1},\"write_ms\":{:.1},\"hit\":{}}}",
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0), r.prompt, r.read_ms, r.write_ms,
                 hit.map_or("null".to_string(), |h| format!("{h:.4}")));
@@ -340,7 +355,7 @@ fn reply_bytes(s: &mut TcpStream, q: Option<&Request>, code: u16, mime: &str, bo
 /// The card's counters are four separate rocm-smi calls. They run at the same time - one
 /// after another they took longer than the page's poll interval - and the answer is held
 /// briefly so that a second caller gets it without starting more processes.
-fn hardware_json() -> String {
+fn hardware_json(sh: &Shared) -> String {
     // --- GPU: one rocm-smi call per group of counters, all at the same time
     static CACHE: std::sync::Mutex<Option<(f64, String)>> = std::sync::Mutex::new(None);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
@@ -480,7 +495,12 @@ fn hardware_json() -> String {
             let gen = |s: &str| match s.split_whitespace().next().unwrap_or("").parse::<f64>().unwrap_or(0.0) {
                 2.5 => 1.0, 5.0 => 2.0, 8.0 => 3.0, 16.0 => 4.0, 32.0 => 5.0, 64.0 => 6.0, _ => 0.0,
             };
-            pcie = format!(r#"{{"speed":"{sp}","width":"{wd}","max_speed":"{msp}","max_width":"{mwd}","gen":{:.1},"max_gen":{:.1}}}"#, gen(&sp), gen(&msp));
+            let us = f64::from_bits(sh.pcie_us.load(Relaxed));
+            let bytes = sh.pcie_bytes.load(Relaxed) as f64;
+            let mb_s = f64::from_bits(sh.pcie_mb_s.load(Relaxed));
+            // what one expert costs over the bus: the time it takes, and the rate that makes
+            let rate = if us > 0.0 { bytes / us } else { 0.0 };   // bytes per microsecond
+            pcie = format!(r#"{{"speed":"{sp}","width":"{wd}","max_speed":"{msp}","max_width":"{mwd}","gen":{:.1},"max_gen":{:.1},"us_per_expert":{:.1},"gb_s":{:.1},"traffic_mb_s":{:.1}}}"#, gen(&sp), gen(&msp), us, rate / 1000.0, mb_s);
             break;
         }
     }
@@ -592,7 +612,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
                 reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx}}}]}}", model(sh).0))?
             }
-            ("GET", "/hardware") => reply(&mut s, Some(&rq), 200, &hardware_json())?,
+            ("GET", "/hardware") => reply(&mut s, Some(&rq), 200, &hardware_json(sh))?,
             ("GET", "/config") => {
                 // the settings that can change while the engine runs, and the rest
                 let t = *sh.tune.lock().unwrap();

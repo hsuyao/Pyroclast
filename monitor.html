@@ -193,7 +193,11 @@
   <!-- ============================ Config ============================ -->
   <section class="view" id="view-config" role="tabpanel" aria-labelledby="tab-btn-config" hidden>
     <div style="max-width:900px;margin:0 auto;padding:var(--st-s-6)">
-      <div class="st-card cfg-card" id="cfg-card">
+      <div class="st-card" id="model-card">
+        <div class="req-head"><span class="card-title">Model</span><span class="muted small" id="model-engine">—</span></div>
+        <table class="kv" id="model-table"></table>
+      </div>
+      <div class="st-card cfg-card" id="cfg-card" style="margin-top:var(--st-s-4)">
         <div class="req-head"><span class="card-title">Settings</span><span class="muted small" id="cfg-note"></span></div>
         <p class="muted small">A setting marked <span class="pill g">runtime</span> can be changed while the engine runs and
           takes effect on the next request. One marked <span class="pill a">restart</span> is fixed when the engine starts:
@@ -488,7 +492,7 @@ function render(props, st, health, m, hw, requests) {
 
   const g = (hw.gpu || {});
   const gpuUse = g["GPU use (%)"] == null ? null : g["GPU use (%)"];
-  setMetric("gpu", gpuUse == null ? null : fmt(gpuUse), "%", props.model_path ? props.model_path.split("/").pop() : "");
+  setMetric("gpu", gpuUse == null ? null : fmt(gpuUse), "%", "");
   spark("sp-gpu", HIST.gpu, 100);
   const vramUsed = g["VRAM Total Used Memory (B)"], vramTotal = g["VRAM Total Memory (B)"];
   const veN = health.vram_experts, teN = health.total_experts;
@@ -506,8 +510,12 @@ function render(props, st, health, m, hw, requests) {
   setMetric("power", power == null ? null : fmt(power, 0), "W", "");
   spark("sp-power", HIST.power);
   const pc = hw.pcie || null;
+  // the link, and what this engine actually gets out of it: the time one expert copy takes
+  // and the rate that makes
+  const pcRate = pc && pc.gb_s ? `${fmt(pc.gb_s, 1)} GB/s per expert copy` : "";
+  const traffic = pc && pc.traffic_mb_s ? `${fmt(pc.traffic_mb_s, 0)} MB/s to the card` : "";
   setMetric("pcie", pc && pc.gen ? `Gen${pc.gen}` : null, pc && pc.width ? `x${pc.width}` : "",
-            pc ? (pc.gen && pc.max_gen && pc.gen < pc.max_gen ? `idle Gen${pc.gen} of ${pc.max_gen}` : `${pc.speed || ""}`) : "");
+            pc ? [traffic, pcRate].filter(Boolean).join(" · ") || (pc.speed || "") : "");
   spark("sp-pcie", HIST.pcie);
   setMetric("cpu", hw.cpu_pct == null ? null : fmt(hw.cpu_pct), "%", hw.cpu_cores ? `${hw.cpu_cores} cores · ${hw.cpu_threads} threads` : "");
   spark("sp-cpu", HIST.cpu, 100);
@@ -680,11 +688,27 @@ let CFG = [];
 async function loadConfig() {
   const form = $("#cfg-form"), msg = $("#cfg-msg");
   try {
-    const r = await fetch("/config", { headers: headers() });
+    const [r, propsR, healthR] = await Promise.all([
+      fetch("/config", { headers: headers() }),
+      fetch("/props", { headers: headers() }),
+      fetch("/health", { headers: headers() }),
+    ]);
     if (!r.ok) throw new Error("HTTP " + r.status);
     const c = await r.json();
     CFG = c.keys || [];
     $("#cfg-note").textContent = c.cmdline || "";
+    // the model, where it lives and what it can do
+    try {
+      const p = await propsR.json(), h = await healthR.json();
+      $("#model-engine").textContent = `${h.engine || "engine"} ${h.version || ""}`;
+      $("#model-table").innerHTML = [
+        ["Model", p.model_path || "–"],
+        ["Context", ((p.default_generation_settings || {}).n_ctx || 0).toLocaleString() + " tokens"],
+        ["Slots", p.total_slots ?? "–"],
+        ["Vision", (p.modalities || {}).vision ? "yes" : "no"],
+        ["Experts in VRAM", h.vram_experts != null ? `${fmt(h.vram_experts)} of ${fmt(h.total_experts)}` : "–"],
+      ].map((r) => `<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td></tr>`).join("");
+    } catch (er) {}
     form.innerHTML = CFG.map((k, i) => {
       const id = "cfg-" + i;
       const badge = k.runtime

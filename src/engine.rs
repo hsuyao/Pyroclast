@@ -1531,6 +1531,7 @@ impl crate::run::Engine for Engine {
     fn parked(&self) -> (usize, usize) { Engine::parked(self) }
     fn trust(&self) -> String { Engine::trust(self) }
     fn pcie(&self) -> f64 { self.pcie }
+    fn expert_bytes(&self) -> usize { self.m.slot() }
     fn max_ctx(&self) -> usize { Engine::max_ctx(self) }
     fn vram_bytes(&self) -> usize { self.own }
     fn vram_experts(&self) -> usize { Engine::vram_experts(self) }

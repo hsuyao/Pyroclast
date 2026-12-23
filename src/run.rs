@@ -96,6 +96,9 @@ pub trait Engine: Send {
     fn stats(&self) -> Stats;
     fn trust(&self) -> String;
     fn pcie(&self) -> f64;
+    /// The size of one expert, in bytes: what a copy over the bus costs.
+    /// The size of one expert, in bytes: what a copy over the bus costs.
+    fn expert_bytes(&self) -> usize { 0 }
     fn max_ctx(&self) -> usize;
     fn vram_bytes(&self) -> usize;
     fn vram_experts(&self) -> usize;
