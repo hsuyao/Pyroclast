@@ -35,6 +35,12 @@ pub struct Shared {
     active: AtomicUsize,
     decoding: AtomicUsize,
     watch: std::sync::Arc<crate::run::Watch>,   // the request in flight: read, written, prompt size, limit
+    tune: Mutex<[f64; 5]>,          // the settings that can change while the engine runs
+    settings: Mutex<String>,       // the rest, as a JSON fragment, written when it starts
+    cmdline: Mutex<String>,        // the command line it was started with
+    started: AtomicU64,            // when it started, in seconds since the epoch
+    req_total: AtomicUsize,        // requests served since it started
+    req_started: AtomicU64,        // when the request in flight started
     tokens: AtomicU64,
     pp_tokens: AtomicU64,
     pp_us: AtomicU64,
@@ -85,7 +91,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()), webui: std::env::var("PYROCLAST_WEBUI").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("monitor.html"))).unwrap_or_else(|| std::path::PathBuf::from("monitor.html"))) });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), tune: Mutex::new([0.35, 160.0, 0.0, 3.0, 7.0]), settings: Mutex::new("[]".into()), cmdline: Mutex::new("".into()), started: AtomicU64::new(0), req_total: AtomicUsize::new(0), req_started: AtomicU64::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()), webui: std::env::var("PYROCLAST_WEBUI").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("monitor.html"))).unwrap_or_else(|| std::path::PathBuf::from("monitor.html"))) });
         let (tx, jobs) = channel();
         // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
@@ -106,6 +112,27 @@ impl Server {
     /// Answers requests until the program is stopped.
     pub fn run(self, mut e: Box<dyn Engine>, tk: Tokenizer, eyes: Option<std::path::PathBuf>) {
         e.set_watch(Some(self.shared.watch.clone()));
+        *self.shared.cmdline.lock().unwrap() = std::env::args().collect::<Vec<_>>().join(" ");
+        {
+            // the settings, for the config page: what they are worth now, and what they are
+            // worth by default
+            fn one(parts: &mut Vec<String>, key: &str, value: String, default: &str, runtime: bool, help: &str) {
+                parts.push(format!(r#"{{"key":"{key}","kind":"number","value":{value},"default":"{default}","runtime":{runtime},"help":"{help}"}}"#));
+            }
+            let o = e.opt();
+            *self.shared.tune.lock().unwrap() = [o.bar as f64, o.memory as f64, o.swaps as f64, o.guess as f64, o.copy as f64];
+            let mut parts: Vec<String> = Vec::new();
+            one(&mut parts, "ctx", o.ctx.to_string(), "524288", false, "How many tokens the conversation may hold; the key-value ring is made for it when the engine starts");
+            one(&mut parts, "threads", o.threads.to_string(), "16", false, "Worker threads; the pool is made when the engine starts");
+            one(&mut parts, "chunk", o.chunk.to_string(), "16384", false, "How many tokens are read at a time; a chunk is one unit of work");
+            one(&mut parts, "reserve", format!("{:.2}", o.reserve), "auto", false, "Video memory kept free for other programs");
+            one(&mut parts, "park", format!("{:.1}", o.park as f64 / (1u64 << 30) as f64), "8.0", false, "GiB of memory for conversations set aside, so a request that continues one gets it back instead of reading it again");
+            one(&mut parts, "checkpoints", o.checkpoints.to_string(), "16", false, "How many checkpoints of the conversation are kept, so it can branch off");
+            one(&mut parts, "prefill_cpu_cost", format!("{:.1}", o.prefill_cpu_cost), "none", false, "How much of the reading is left to the processor, as a cost per token");
+            one(&mut parts, "kv", format!("\"{:?}\"", o.kv).to_lowercase(), "f16", false, "How the keys and values are kept: f16, q8_0 or q4_0");
+            *self.shared.settings.lock().unwrap() = parts.join(",");
+        }
+        self.shared.started.store(now() as u64, SeqCst);
         self.shared.sees.store(eyes.is_some(), SeqCst);
         self.shared.kind.store(kind(tk.family), SeqCst);
         let tk = Arc::new(tk);
@@ -121,6 +148,19 @@ impl Server {
         for mut job in self.jobs {
             if job.cancel.load(SeqCst) { continue; }
             e.set_cancel(job.cancel.clone());
+            // the settings that can change while the engine runs take effect here, so a
+            // request in flight keeps the values it started with
+            {
+                let t = *self.shared.tune.lock().unwrap();
+                e.set_memory(t[1] as f32);
+                let o = e.opt();
+                o.bar = t[0] as f32;
+                o.swaps = t[2] as usize;
+                o.guess = t[3] as usize;
+                o.copy = t[4] as usize;
+            }
+            self.shared.req_started.store(now() as u64, SeqCst);
+            self.shared.req_total.fetch_add(1, SeqCst);
             self.shared.watch.gen.store(0, Relaxed);
             self.shared.watch.read.store(0, Relaxed);
             self.shared.watch.prompt.store(job.ids.len() as u64, Relaxed);
@@ -427,8 +467,25 @@ fn hardware_json() -> String {
         }
     }
     let cores = threads;
+    // the card's own device node knows the link; rocm-smi does not report it here
+    let mut pcie = String::from("null");
+    if let Ok(dirs) = std::fs::read_dir("/sys/bus/pci/devices") {
+        for e in dirs.flatten() {
+            let drv = std::fs::read_link(e.path().join("driver")).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            if drv.as_deref() != Some("amdgpu") { continue; }
+            let g = |f: &str| std::fs::read_to_string(e.path().join(f)).ok().map(|x| x.trim().to_string()).unwrap_or_default();
+            let (sp, wd) = (g("current_link_speed"), g("current_link_width"));
+            let (msp, mwd) = (g("max_link_speed"), g("max_link_width"));
+            // the generation is a name: 2.5 GT/s is Gen1, 5 is Gen2, 8 is Gen3, 16 is Gen4, 32 is Gen5
+            let gen = |s: &str| match s.split_whitespace().next().unwrap_or("").parse::<f64>().unwrap_or(0.0) {
+                2.5 => 1.0, 5.0 => 2.0, 8.0 => 3.0, 16.0 => 4.0, 32.0 => 5.0, 64.0 => 6.0, _ => 0.0,
+            };
+            pcie = format!(r#"{{"speed":"{sp}","width":"{wd}","max_speed":"{msp}","max_width":"{mwd}","gen":{:.1},"max_gen":{:.1}}}"#, gen(&sp), gen(&msp));
+            break;
+        }
+    }
     let n = |o: Option<f64>| o.map(|v| format!("{v:.2}")).unwrap_or_else(|| "null".to_string());
-    let body = format!("{{\"gpu\":{{{gpu}}},\"mem_total_bytes\":{},\"mem_available_bytes\":{},\"mem_used_pct\":{:.1},\"cpu_pct\":{},\"cpu_cores\":{cores},\"cpu_threads\":{threads},\"disk_read_mb_s\":{},\"disk_write_mb_s\":{}}}",
+    let body = format!("{{\"gpu\":{{{gpu}}},\"pcie\":{pcie},\"mem_total_bytes\":{},\"mem_available_bytes\":{},\"mem_used_pct\":{:.1},\"cpu_pct\":{},\"cpu_cores\":{cores},\"cpu_threads\":{threads},\"disk_read_mb_s\":{},\"disk_write_mb_s\":{}}}",
         total * 1024, avail * 1024,
         if total > 0 { 100.0 * (total - avail) as f64 / total as f64 } else { 0.0 },
         n(cpu_pct), n(disk_r), n(disk_w));
@@ -511,9 +568,10 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 let (act, dec) = (sh.active.load(SeqCst), sh.decoding.load(SeqCst));
                 let phase = if dec > 0 { "decode" } else if act > 0 { "prefill" } else { "idle" };
                 let w = &sh.watch;
-                let b = format!("{{\"busy\":{},\"queued\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"parked\":{},\"parked_bytes\":{},\"park_budget\":{},\"model\":\"{}\",\"live_read\":{},\"live_gen\":{},\"live_prompt\":{},\"live_max\":{}}}",
+                let b = format!("{{\"busy\":{},\"queued\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"parked\":{},\"parked_bytes\":{},\"park_budget\":{},\"model\":\"{}\",\"live_read\":{},\"live_gen\":{},\"live_prompt\":{},\"live_max\":{},\"started\":{},\"req_total\":{},\"req_started\":{}}}",
                     act > 0, act.saturating_sub(1), sh.last_prompt.load(SeqCst), sh.last_gen.load(SeqCst), sh.parked_n.load(SeqCst), sh.parked_bytes.load(SeqCst), sh.park_budget.load(SeqCst), model(sh).0,
-                    w.read.load(SeqCst), w.gen.load(SeqCst), w.prompt.load(SeqCst), w.max.load(SeqCst));
+                    w.read.load(SeqCst), w.gen.load(SeqCst), w.prompt.load(SeqCst), w.max.load(SeqCst),
+                    sh.started.load(SeqCst), sh.req_total.load(SeqCst), sh.req_started.load(SeqCst));
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/requests") => {
@@ -535,6 +593,45 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx}}}]}}", model(sh).0))?
             }
             ("GET", "/hardware") => reply(&mut s, Some(&rq), 200, &hardware_json())?,
+            ("GET", "/config") => {
+                // the settings that can change while the engine runs, and the rest
+                let t = *sh.tune.lock().unwrap();
+                let rest = sh.settings.lock().unwrap().clone();
+                let mut live = String::new();
+                for (i, key) in crate::run::TUNE.iter().enumerate() {
+                    let (value, default, help) = match *key {
+                        "bar" => (t[0], 0.35, "How far a graph is built before it is good enough; lower writes faster"),
+                        "memory" => (t[1], 160.0, "Tokens over which the use of the experts is averaged, so the busy ones stay in video memory"),
+                        "swaps" => (t[2], 0.0, "How many times the table of experts is swapped per pass; 0 means as many as the work needs"),
+                        "guess" => (t[3], 3.0, "How many tokens the draft head may guess per pass"),
+                        "copy" => (t[4], 7.0, "How wide the copies of experts are"),
+                        _ => (0.0, 0.0, ""),
+                    };
+                    if i > 0 { live.push(','); }
+                    live.push_str(&format!(r#"{{"key":"{key}","kind":"number","value":{value},"default":{default},"runtime":true,"help":"{help}"}}"#));
+                }
+                let rest = rest.trim().to_string();
+                let sep = if rest.is_empty() { "" } else { "," };
+                let cmd = sh.cmdline.lock().unwrap().trim().replace('\\', "\\\\").replace('"', "\\\"");
+                let body = format!(r#"{{"keys":[{live}{sep}{rest}],"cmdline":"{cmd}"}}"#);
+                reply(&mut s, Some(&rq), 200, &body)?
+            }
+            ("POST", "/config") => {
+                // only the settings that can change while the engine runs
+                let b = match std::str::from_utf8(&rq.body).map_err(|e| e.to_string()).and_then(J::parse) {
+                    Ok(b) => b, Err(e) => { reply(&mut s, Some(&rq), 400, &fail("invalid_request_error", &format!("bad JSON: {e}")))?; return Ok(()); }
+                };
+                let mut t = *sh.tune.lock().unwrap();
+                for (i, key) in crate::run::TUNE.iter().enumerate() {
+                    let Some(v) = b.get(key).and_then(|v| v.num()) else { continue };
+                    let (lo, hi) = match *key { "bar" => (0.0, 1.0), "memory" => (1.0, 100000.0), "swaps" => (0.0, 1024.0), "guess" => (0.0, 64.0), _ => (0.0, 1024.0) };
+                    if v < lo || v > hi { reply(&mut s, Some(&rq), 400, &fail("invalid_request_error", &format!("{key}: {v} is out of range ({lo}..{hi})")))?; return Ok(()); }
+                    t[i] = v;
+                }
+                *sh.tune.lock().unwrap() = t;
+                let body = format!(r#"{{"applied":[{},{},{},{},{}],"note":"takes effect on the next request"}}"#, t[0], t[1], t[2], t[3], t[4]);
+                reply(&mut s, Some(&rq), 200, &body)?
+            }
             ("GET", "/props") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
                 reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{}\",\"total_slots\":1,\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", model(sh).0, sh.sees.load(SeqCst)))?

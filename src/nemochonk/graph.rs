@@ -736,6 +736,9 @@ impl Engine {
         let subs = t.div_ceil(SUB);
         let mut gi = 0;
         for (b, blk) in m.blocks.iter().enumerate() {
+            // the read's progress, block by block: a prompt shorter than one chunk still
+            // shows a curve
+            if let Some(w) = &self.watch { w.read.fetch_add((t / m.blocks.len().max(1)) as u64, Relaxed); }
             let mut seq = 0;
             if let Ffn::Moe(q) = &blk.ffn {
                 let sc = &self.sc;

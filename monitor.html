@@ -35,6 +35,14 @@
     border-radius:var(--st-r-md);background:var(--st-surface-2);border:1px solid var(--st-line)}
   .mymsg.user .body{background:var(--st-accent-tint);border-color:transparent}
   .mymsg .body.think{color:var(--st-ink-muted);font-style:italic}
+  .cfg-row{display:grid;grid-template-columns:1fr 130px 90px;gap:var(--st-s-3);align-items:center;
+    padding:var(--st-s-3) 0;border-bottom:1px solid var(--st-line-soft)}
+  .cfg-row:last-child{border-bottom:0}
+  .cfg-row label{color:var(--st-ink-soft);font-size:var(--st-fs-sm)}
+  .cfg-row code{margin:0 var(--st-s-2);color:var(--st-accent-text)}
+  .cfg-row .st-input{width:100%}
+  .cfg-row input:disabled{opacity:.6}
+  @media(max-width:700px){.cfg-row{grid-template-columns:1fr 110px}}
 </style>
 </head>
 <body>
@@ -47,6 +55,8 @@
       <svg class="st-icon st-icon--sm"><use href="/web/sprite.svg#i-chat"/></svg>Chat</button>
     <button class="st-tab" role="tab" id="tab-btn-api" aria-controls="view-api" aria-selected="false" data-tab="api">
       <svg class="st-icon st-icon--sm"><use href="/web/sprite.svg#i-bolt"/></svg>API</button>
+    <button class="st-tab" role="tab" id="tab-btn-config" aria-controls="view-config" aria-selected="false" data-tab="config">
+      <svg class="st-icon st-icon--sm"><use href="/web/sprite.svg#i-settings"/></svg>Config</button>
   </nav>
   <span class="st-header__spacer"></span>
   <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite">
@@ -180,6 +190,27 @@
       </div>
     </div>
   </section>
+  <!-- ============================ Config ============================ -->
+  <section class="view" id="view-config" role="tabpanel" aria-labelledby="tab-btn-config" hidden>
+    <div style="max-width:900px;margin:0 auto;padding:var(--st-s-6)">
+      <div class="st-card cfg-card" id="cfg-card">
+        <div class="req-head"><span class="card-title">Settings</span><span class="muted small" id="cfg-note"></span></div>
+        <p class="muted small">A setting marked <span class="pill g">runtime</span> can be changed while the engine runs and
+          takes effect on the next request. One marked <span class="pill a">restart</span> is fixed when the engine starts:
+          the key-value ring, the video memory budget, the thread pool and the chunk size are made then, so changing it
+          means starting the engine again.</p>
+        <div class="cfg-form" id="cfg-form"></div>
+        <div class="cfg-actions"><button class="st-btn st-btn--primary" id="cfg-save" type="button">Apply</button>
+          <span class="muted small" id="cfg-msg" role="status"></span></div>
+      </div>
+      <div class="st-card" style="margin-top:var(--st-s-4)">
+        <div class="req-head"><span class="card-title">Sampling</span><span class="muted small">per request</span></div>
+        <p class="muted small">These are the defaults of the engine. Every request may set its own; a request that sets
+          <code>repeat_penalty</code> or <code>temperature</code> wins over them.</p>
+        <table class="kv" id="sampling"></table>
+      </div>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -221,10 +252,11 @@ document.querySelectorAll(".st-tab").forEach((b) => b.addEventListener("click", 
     x.setAttribute("aria-selected", x === b ? "true" : "false");
     x.classList.toggle("on", x === b);
   });
-  ["monitor", "chat", "api"].forEach((t) => {
+  ["monitor", "chat", "api", "config"].forEach((t) => {
     $("#view-" + t).hidden = t !== b.dataset.tab;
   });
   if (b.dataset.tab === "monitor") poll();
+  if (b.dataset.tab === "config") loadConfig();
 }));
 
 /* ---------------- key ---------------- */
@@ -287,6 +319,7 @@ function setMetric(key, value, unit, sub) {
 
 /* ---------------- history for the sparklines ---------------- */
 const HIST = { tok_s: [], prefill: [], gpu: [], vram: [], temp: [], power: [], pcie: [], cpu: [], disk: [] };
+const LAST = { speed: null, prefill: null };   // the last value each rate had
 function push(k, v) { const a = HIST[k]; a.push(v == null ? 0 : v); if (a.length > 60) a.shift(); }
 
 /* ---------------- the live rate of the request in flight ----------------
@@ -305,6 +338,14 @@ function rate(list, v) {
   const [v0, t0] = list[0], [v1, t1] = list[list.length - 1];
   if (v1 <= v0 || t1 <= t0) return null;
   return (v1 - v0) / (t1 - t0);
+}
+/* the curve keeps the last value instead of dropping to zero: between requests the engine
+   is not slower, it is simply not working, and a curve that falls to the floor every time
+   a request ends says nothing */
+function hold(list, v) {
+  const last = list.length ? list[list.length - 1] : 0;
+  list.push(v == null ? last : v);
+  if (list.length > 60) list.shift();
 }
 
 /* ---------------- prometheus text ---------------- */
@@ -380,8 +421,16 @@ function render(props, st, health, m, hw, requests) {
   // only move when a request finishes, so a rate taken from them describes the last
   // request, not this one.
   const tg = rate(RATE.gen, st.live_gen || 0);
-  const pp = rate(RATE.read, st.live_read || 0);
+  // The read is counted block by block, so the difference between two samples is coarse.
+  // The average since the request started is the honest number, and it moves even for a
+  // prompt that is read in one go.
+  const elapsed = st.req_started ? Math.max(0.05, Date.now() / 1000 - st.req_started) : 0;
+  const pp = st.live_read ? (st.live_read / elapsed) : null;
   prevM = m; prevT = now;
+
+  // the request that finished last: its numbers are the ones the cards show when the
+  // engine is idle
+  lastReq = requests[0] || null;
 
   /* model state */
   const state = st.busy ? (st.phase === "decode" ? "generating" : "reading") : "idle";
@@ -415,12 +464,26 @@ function render(props, st, health, m, hw, requests) {
 
   /* the eight cards */
   // Only the live rate: an idle engine has no speed, and a leftover number from the last
-  // request reads as if it were still running. What the last request did is in the table
-  // below, one row per request.
-  const speed = state === "generating" ? tg : null;
-  setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s", state === "generating" ? "Decode now" : "idle");
-  const prefill = state === "reading" ? pp : null;
-  setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s", state === "reading" ? "Prefill now" : "idle");
+  // request reads as if it were still running. The last value it had is kept and shown as
+  // such.
+  const live = state === "generating" ? tg : null;
+  if (live != null) LAST.speed = live;
+  // when the engine is idle the rate of the request that finished last stands in: a short
+  // request is over before the next poll, and its rate is in the request log
+  const decodeRate = lastReq && lastReq.write_ms > 0 ? lastReq.written / (lastReq.write_ms / 1000) : null;
+  const shown = live != null ? live : (LAST.speed != null ? LAST.speed : decodeRate);
+  setMetric("speed", shown != null ? fmt(shown, 1) : null, "t/s",
+            state === "generating" ? "Decode now" : (shown != null ? "last run" : "idle"));
+  // the read: what has been read out of the prompt, and how fast. While a request is reading
+  // that is the average since it started; a short prompt is read in a moment and the poll
+  // misses it, so the rate of the last finished request stands in - every request leaves a
+  // point on the curve.
+  const readRate = lastReq && lastReq.read_ms > 0
+    ? Math.max(0, (lastReq.prompt - (lastReq.cached || 0))) / (lastReq.read_ms / 1000) : null;
+  const prefill = state === "reading" ? pp : readRate;
+  if (prefill != null) LAST.prefill = prefill;
+  setMetric("prefill", prefill != null ? fmt(prefill) : null, "t/s",
+            state === "reading" ? "Prefill now" : (LAST.prefill != null ? "last run" : "idle"));
   spark("sp-speed", HIST.tok_s); spark("sp-prefill", HIST.prefill);
 
   const g = (hw.gpu || {});
@@ -442,7 +505,9 @@ function render(props, st, health, m, hw, requests) {
   const power = g["Average Graphics Package Power (W)"];
   setMetric("power", power == null ? null : fmt(power, 0), "W", "");
   spark("sp-power", HIST.power);
-  setMetric("pcie", null, "", "not reported by this card");
+  const pc = hw.pcie || null;
+  setMetric("pcie", pc && pc.gen ? `Gen${pc.gen}` : null, pc && pc.width ? `x${pc.width}` : "",
+            pc ? (pc.gen && pc.max_gen && pc.gen < pc.max_gen ? `idle Gen${pc.gen} of ${pc.max_gen}` : `${pc.speed || ""}`) : "");
   spark("sp-pcie", HIST.pcie);
   setMetric("cpu", hw.cpu_pct == null ? null : fmt(hw.cpu_pct), "%", hw.cpu_cores ? `${hw.cpu_cores} cores · ${hw.cpu_threads} threads` : "");
   spark("sp-cpu", HIST.cpu, 100);
@@ -451,7 +516,9 @@ function render(props, st, health, m, hw, requests) {
             hw.disk_write_mb_s == null ? "" : `write ${fmt(hw.disk_write_mb_s, 1)} MB/s`);
   spark("sp-disk", HIST.disk);
 
-  push("tok_s", speed); push("prefill", prefill); push("gpu", gpuUse);
+  // the rates keep their last value in the curve; the rest are plain measurements
+  hold(HIST.tok_s, live); hold(HIST.prefill, prefill);
+  push("gpu", gpuUse);
   push("vram", vramUsed == null ? null : vramUsed / 1073741824);
   push("temp", tempEdge); push("power", power); push("cpu", hw.cpu_pct); push("disk", hw.disk_read_mb_s);
 
@@ -497,11 +564,20 @@ function render(props, st, health, m, hw, requests) {
   }
   $("#req-kept").textContent = requests.length ? `${requests.length} kept` : "";
   lastReq = requests[0] || null;
-  const tot = requests.reduce((a, r) => {
-    a.prompt += r.prompt || 0; a.cached += r.cached || 0; a.written += r.written || 0; return a;
-  }, { prompt: 0, cached: 0, written: 0 });
-  $("#req-totals").textContent = requests.length
-    ? `${requests.length} requests shown · ${fmt(tot.prompt - tot.cached)} prompt tokens read (${fmt(tot.cached)} reused) · ${fmt(tot.written)} written`
+  // The totals of the whole run, the way Strata writes them: how many requests, how many
+  // prompt tokens were read (and how many came from the cache), how many were written, and
+  // the rates over the whole run - not just the last request.
+  const read = m["llamacpp:prompt_tokens_total"] || 0;
+  const reused = m["llamacpp:prompt_tokens_cached_total"] || 0;
+  const written = m["llamacpp:tokens_predicted_total"] || 0;
+  const readSec = m["llamacpp:prompt_seconds_total"] || 0;
+  const writeSec = m["llamacpp:tokens_predicted_seconds_total"] || 0;
+  const total = st.req_total || requests.length;
+  const since = st.started ? new Date(st.started * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : null;
+  const pSpeed = readSec > 0 ? read / readSec : null;
+  const oSpeed = writeSec > 0 ? written / writeSec : null;
+  $("#req-totals").textContent = total
+    ? `Since ${since || "the start"}: ${fmt(total)} requests · ${fmt(read)} prompt tokens read${pSpeed ? ` at ${fmt(pSpeed)} tok/s` : ""} (${fmt(reused)} reused) · ${fmt(written)} written${oSpeed ? ` at ${fmt(oSpeed, 1)} tok/s` : ""}`
     : "";
 
   /* the conversation cache */
@@ -597,6 +673,64 @@ $("#apisend").addEventListener("click", async () => {
     out.innerHTML = `<div class="row"><b>HTTP ${r.status}</b><span class="meta">${((performance.now() - t0) / 1000).toFixed(2)} s</span></div>`
       + `<pre>${esc(pretty)}</pre>`;
   } catch (er) { out.textContent = String(er); }
+});
+
+/* ---------------- config ---------------- */
+let CFG = [];
+async function loadConfig() {
+  const form = $("#cfg-form"), msg = $("#cfg-msg");
+  try {
+    const r = await fetch("/config", { headers: headers() });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const c = await r.json();
+    CFG = c.keys || [];
+    $("#cfg-note").textContent = c.cmdline || "";
+    form.innerHTML = CFG.map((k, i) => {
+      const id = "cfg-" + i;
+      const badge = k.runtime
+        ? '<span class="pill g">runtime</span>'
+        : '<span class="pill a">restart</span>';
+      const val = k.value == null ? "" : (typeof k.value === "number" ? String(Number(k.value.toFixed(4))) : String(k.value));
+      return `<div class="cfg-row">
+        <label for="${id}">${esc(k.help || k.key)}<code>${esc(k.key)}</code> ${badge}</label>
+        <input class="st-input" id="${id}" type="number" step="any" value="${esc(val)}" ${k.runtime ? "" : "disabled"}>
+        <span class="muted small">default ${esc(k.default)}</span>
+      </div>`;
+    }).join("");
+    // the defaults of the engine, for the sampling table
+    $("#sampling").innerHTML = [
+      ["temperature", "0.7", "0 is always the most likely word"],
+      ["top_p", "0.95", "the share of the words that may be picked from"],
+      ["min_p", "0.005", "a word is dropped below this share of the most likely one"],
+      ["top_k", "0 (off)", "how many words may be picked from"],
+      ["repeat_penalty", "1.1", "how hard a word that was said already is pushed down; 1.0 is no penalty"],
+      ["seed", "fresh each request", "the same seed gives the same answer"],
+    ].map((r) => `<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td><td class="muted">${esc(r[2])}</td></tr>`).join("");
+  } catch (e) {
+    form.innerHTML = "";
+    msg.textContent = "the settings do not come: " + e.message;
+  }
+}
+$("#cfg-save").addEventListener("click", async () => {
+  const msg = $("#cfg-msg");
+  const body = {};
+  CFG.forEach((k, i) => {
+    if (!k.runtime) return;
+    const el = document.getElementById("cfg-" + i);
+    const v = parseFloat(el.value);
+    if (!isNaN(v)) body[k.key] = v;
+  });
+  if (!Object.keys(body).length) { msg.textContent = "nothing to apply"; return; }
+  msg.textContent = "applying…";
+  try {
+    const r = await fetch("/config", {
+      method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, headers()),
+      body: JSON.stringify(body),
+    });
+    const t = await r.text();
+    msg.textContent = r.ok ? "applied · takes effect on the next request" : "not applied: " + t.slice(0, 160);
+    if (r.ok) loadConfig();
+  } catch (e) { msg.textContent = String(e); }
 });
 
 poll();

@@ -1169,6 +1169,9 @@ impl Engine {
         let mut gi = 0;
         let host0 = Instant::now();
         for (b, blk) in m.blocks.iter().enumerate() {
+            // the read's progress, block by block: a prompt shorter than one chunk still
+            // shows a curve
+            if let Some(w) = &self.watch { w.read.fetch_add((t / m.blocks.len().max(1)) as u64, Relaxed); }
             let sc = &self.sc;
             self.stamp();
             for (j, &(o, n)) in subs.iter().enumerate() {
