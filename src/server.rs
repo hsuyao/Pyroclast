@@ -514,6 +514,11 @@ fn hardware_json(sh: &Shared) -> String {
     *CACHE.lock().unwrap() = Some((now, body.clone()));
     body
 }
+/// A redirect, for the root of the address that reaches the engine.
+fn reply_redirect(s: &mut TcpStream, q: Option<&Request>, code: u16, to: &str) -> std::io::Result<()> {
+    let keep = q.is_some_and(|q| q.keep);
+    s.write_all(format!("HTTP/1.1 {code} {}\r\nLocation: {to}\r\nContent-Length: 0\r\n{}Connection: {}\r\n\r\n", reason(code), cors(q), if keep { "keep-alive" } else { "close" }).as_bytes())
+}
 fn fail(kind: &str, msg: &str) -> String { format!("{{\"error\":{{\"message\":{},\"type\":{},\"code\":null,\"param\":null}}}}", q(msg), q(kind)) }
 
 /// Has the other side closed the connection?
@@ -565,8 +570,10 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
             }
         }
         if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
+        // the page and the root that leads to it carry no data; the page asks for the key
+        let open_path = rq.path == "/" || rq.path.starts_with("/monitor") || rq.path.starts_with("/web/");
         if let Some(k) = sh.api_key.as_deref() {
-            if !bearer_ok(&rq, k) { return reply(&mut s, Some(&rq), 401, &fail("invalid_request_error", "Invalid API key")); }
+            if !open_path && !bearer_ok(&rq, k) { return reply(&mut s, Some(&rq), 401, &fail("invalid_request_error", "Invalid API key")); }
         }
         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
         match (rq.method.as_str(), path) {
@@ -654,6 +661,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 let body = format!(r#"{{"applied":[{},{},{},{},{}],"note":"takes effect on the next request"}}"#, t[0], t[1], t[2], t[3], t[4]);
                 reply(&mut s, Some(&rq), 200, &body)?
             }
+            ("GET", "/") => reply_redirect(&mut s, Some(&rq), 302, "/monitor")?,
             ("GET", "/props") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
                 reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{}\",\"total_slots\":1,\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", model(sh).0, sh.sees.load(SeqCst)))?

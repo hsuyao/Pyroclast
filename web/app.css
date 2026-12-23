@@ -1,3 +1,7 @@
+/* ───────────────────────────────────────────────────────────────────────────────
+   From the Strata web UI: Copyright (c) 2026 Niko1221 and the Strata contributors,
+   MIT License. Changed afterwards. The full text is in NOTICE.
+   ─────────────────────────────────────────────────────────────────────────────── */
 /* Strata web app - layout on top of tokens.css + components.css (the Strata UI kit). Colours, type, radii and
    shadows come only from the kit's tokens. */
 [hidden] { display: none !important; }

@@ -35,13 +35,19 @@
     border-radius:var(--st-r-md);background:var(--st-surface-2);border:1px solid var(--st-line)}
   .mymsg.user .body{background:var(--st-accent-tint);border-color:transparent}
   .mymsg .body.think{color:var(--st-ink-muted);font-style:italic}
-  .cfg-row{display:grid;grid-template-columns:1fr 130px 90px;gap:var(--st-s-3);align-items:center;
+  .cfg-row{display:grid;grid-template-columns:1fr 130px 90px;gap:var(--st-s-2) var(--st-s-4);align-items:center;
     padding:var(--st-s-3) 0;border-bottom:1px solid var(--st-line-soft)}
   .cfg-row:last-child{border-bottom:0}
   .cfg-row label{color:var(--st-ink-soft);font-size:var(--st-fs-sm)}
   .cfg-row code{margin:0 var(--st-s-2);color:var(--st-accent-text)}
   .cfg-row .st-input{width:100%}
   .cfg-row input:disabled{opacity:.6}
+  /* the explanation lies under the row and runs the whole width: in a column of its own it
+     was wrapped into a handful of lines and the row grew taller than the setting */
+  .cfg-help{grid-column:1/-1;color:var(--st-ink-soft);font-size:var(--st-fs-xs);line-height:1.55;margin-top:var(--st-s-1)}
+  /* Strata's body does not scroll; each view does. Only the monitor and about views were
+     given that, so the ones added here have to be told to scroll themselves. */
+  #view-config, #view-api, #view-chat { overflow-y: auto; }
   @media(max-width:700px){.cfg-row{grid-template-columns:1fr 110px}}
 </style>
 </head>
@@ -737,9 +743,10 @@ async function loadConfig() {
         : '<span class="pill a">restart</span>';
       const val = k.value == null ? "" : (typeof k.value === "number" ? String(Number(k.value.toFixed(4))) : String(k.value));
       return `<div class="cfg-row">
-        <label for="${id}">${esc(k.help || k.key)}<code>${esc(k.key)}</code> ${badge}</label>
+        <label for="${id}"><code>${esc(k.key)}</code> ${badge}</label>
         <input class="st-input" id="${id}" type="number" step="any" value="${esc(val)}" ${k.runtime ? "" : "disabled"}>
         <span class="muted small">default ${esc(k.default)}</span>
+        <div class="cfg-help">${esc(k.help || "")}</div>
       </div>`;
     }).join("");
     // the defaults of the engine, for the sampling table

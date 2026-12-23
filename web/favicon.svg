@@ -1,3 +1,5 @@
+<!-- From the Strata web UI: Copyright (c) 2026 Niko1221 and the Strata contributors,
+     MIT License. Changed afterwards. The full text is in NOTICE. -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
   <!-- The tab icon: the layer stack the app's panels use (serve/web/sprite.svg, i-layers),
        drawn bold enough to stay readable at 16 px. -->

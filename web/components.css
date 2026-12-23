@@ -1,3 +1,7 @@
+/* ───────────────────────────────────────────────────────────────────────────────
+   From the Strata web UI: Copyright (c) 2026 Niko1221 and the Strata contributors,
+   MIT License. Changed afterwards. The full text is in NOTICE.
+   ─────────────────────────────────────────────────────────────────────────────── */
 /* Strata UI — components. Requires tokens.css. */
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;background:var(--st-bg);color:var(--st-ink);font-family:var(--st-font);font-size:var(--st-fs-base);line-height:var(--st-lh-body);-webkit-font-smoothing:antialiased}
