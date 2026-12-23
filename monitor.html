@@ -324,6 +324,7 @@ function setMetric(key, value, unit, sub) {
 /* ---------------- history for the sparklines ---------------- */
 const HIST = { tok_s: [], prefill: [], gpu: [], vram: [], temp: [], power: [], pcie: [], cpu: [], disk: [] };
 const LAST = { speed: null, prefill: null };   // the last value each rate had
+let LAST_REQ = "";                            // the request the curve last took a mark from
 function push(k, v) { const a = HIST[k]; a.push(v == null ? 0 : v); if (a.length > 60) a.shift(); }
 
 /* ---------------- the live rate of the request in flight ----------------
@@ -343,15 +344,6 @@ function rate(list, v) {
   if (v1 <= v0 || t1 <= t0) return null;
   return (v1 - v0) / (t1 - t0);
 }
-/* the curve keeps the last value instead of dropping to zero: between requests the engine
-   is not slower, it is simply not working, and a curve that falls to the floor every time
-   a request ends says nothing */
-function hold(list, v) {
-  const last = list.length ? list[list.length - 1] : 0;
-  list.push(v == null ? last : v);
-  if (list.length > 60) list.shift();
-}
-
 /* ---------------- prometheus text ---------------- */
 function prom(text) {
   const d = {};
@@ -424,8 +416,7 @@ function render(props, st, health, m, hw, requests) {
   // The live rate: the engine's own counters move while it works. The /metrics counters
   // only move when a request finishes, so a rate taken from them describes the last
   // request, not this one.
-  const tg = rate(RATE.gen, st.live_gen || 0);
-  // The read is counted block by block, so the difference between two samples is coarse.
+  const tg = rate(RATE.gen, st.live_gen || 0);  // The read is counted block by block, so the difference between two samples is coarse.
   // The average since the request started is the honest number, and it moves even for a
   // prompt that is read in one go.
   const elapsed = st.req_started ? Math.max(0.05, Date.now() / 1000 - st.req_started) : 0;
@@ -467,27 +458,26 @@ function render(props, st, health, m, hw, requests) {
   setPill(on, on === "idle" ? "Idle" : on === "queued" ? `${st.queued} queued` : on === "generating" ? `Generating · ${tg ? tg.toFixed(1) : "?"} tok/s` : "Reading prompt");
 
   /* the eight cards */
-  // Only the live rate: an idle engine has no speed, and a leftover number from the last
-  // request reads as if it were still running. The last value it had is kept and shown as
-  // such.
-  const live = state === "generating" ? tg : null;
-  if (live != null) LAST.speed = live;
-  // when the engine is idle the rate of the request that finished last stands in: a short
-  // request is over before the next poll, and its rate is in the request log
+  // Two different things, kept apart:
+  //   the curve follows what is happening now, so it falls back to zero when the engine is
+  //   idle - a curve that stays high reads as if it were still working;
+  //   the card keeps the last value it had, and says so, because a number that vanishes
+  //   between requests tells nothing.
+  const liveSpeed = state === "generating" ? tg : null;
+  const livePrefill = state === "reading" ? pp : null;
+  if (liveSpeed != null) LAST.speed = liveSpeed;
+  if (livePrefill != null) LAST.prefill = livePrefill;
+  // the rates of the request that finished last: a short request is over before the next
+  // poll, so its own numbers are the only ones left
   const decodeRate = lastReq && lastReq.write_ms > 0 ? lastReq.written / (lastReq.write_ms / 1000) : null;
-  const shown = live != null ? live : (LAST.speed != null ? LAST.speed : decodeRate);
-  setMetric("speed", shown != null ? fmt(shown, 1) : null, "t/s",
-            state === "generating" ? "Decode now" : (shown != null ? "last run" : "idle"));
-  // the read: what has been read out of the prompt, and how fast. While a request is reading
-  // that is the average since it started; a short prompt is read in a moment and the poll
-  // misses it, so the rate of the last finished request stands in - every request leaves a
-  // point on the curve.
   const readRate = lastReq && lastReq.read_ms > 0
     ? Math.max(0, (lastReq.prompt - (lastReq.cached || 0))) / (lastReq.read_ms / 1000) : null;
-  const prefill = state === "reading" ? pp : readRate;
-  if (prefill != null) LAST.prefill = prefill;
-  setMetric("prefill", prefill != null ? fmt(prefill) : null, "t/s",
-            state === "reading" ? "Prefill now" : (LAST.prefill != null ? "last run" : "idle"));
+  const shownSpeed = liveSpeed != null ? liveSpeed : (LAST.speed != null ? LAST.speed : decodeRate);
+  const shownPrefill = livePrefill != null ? livePrefill : (LAST.prefill != null ? LAST.prefill : readRate);
+  setMetric("speed", shownSpeed != null ? fmt(shownSpeed, 1) : null, "t/s",
+            state === "generating" ? "Decode now" : (shownSpeed != null ? "last run" : "idle"));
+  setMetric("prefill", shownPrefill != null ? fmt(shownPrefill) : null, "t/s",
+            state === "reading" ? "Prefill now" : (shownPrefill != null ? "last run" : "idle"));
   spark("sp-speed", HIST.tok_s); spark("sp-prefill", HIST.prefill);
 
   const g = (hw.gpu || {});
@@ -524,10 +514,19 @@ function render(props, st, health, m, hw, requests) {
             hw.disk_write_mb_s == null ? "" : `write ${fmt(hw.disk_write_mb_s, 1)} MB/s`);
   spark("sp-disk", HIST.disk);
 
-  // the rates keep their last value in the curve; the rest are plain measurements
-  hold(HIST.tok_s, live); hold(HIST.prefill, prefill);
-  push("gpu", gpuUse);
-  push("vram", vramUsed == null ? null : vramUsed / 1073741824);
+  // The curve follows the moment: zero while nothing happens. A request that has just
+  // finished leaves one mark of its own rates, so a short read is still there - the poll
+  // never saw it happen.
+  const reqMark = requests.length ? `${requests[0].time}:${requests[0].written}` : "";
+  if (reqMark && reqMark !== LAST_REQ) {
+    LAST_REQ = reqMark;
+    push("tok_s", decodeRate);
+    push("prefill", readRate);
+  } else {
+    push("tok_s", liveSpeed);
+    push("prefill", livePrefill);
+  }
+  push("gpu", gpuUse);  push("vram", vramUsed == null ? null : vramUsed / 1073741824);
   push("temp", tempEdge); push("power", power); push("cpu", hw.cpu_pct); push("disk", hw.disk_read_mb_s);
 
   /* context fill, experts, RAM, temperature */
