@@ -115,7 +115,9 @@
         </div>
         <div class="st-card req-card">
           <div class="req-head"><span class="card-title">Recent requests</span>
-            <span class="muted small" id="req-kept"></span></div>
+            <span style="display:flex;gap:var(--st-s-3);align-items:center">
+              <span class="muted small" id="req-kept"></span>
+              <button class="st-btn st-btn--secondary" id="req-all" type="button">Show all</button></span></div>
           <div class="table-wrap" id="req-wrap">
             <table class="st-table">
               <thead><tr><th>Time</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num">Output</th>
@@ -325,6 +327,7 @@ function setMetric(key, value, unit, sub) {
 const HIST = { tok_s: [], prefill: [], gpu: [], vram: [], temp: [], power: [], pcie: [], cpu: [], disk: [] };
 const LAST = { speed: null, prefill: null };   // the last value each rate had
 let LAST_REQ = "";                            // the request the curve last took a mark from
+let REQ_ALL = false;                           // the request table: the last 12, or all of them
 function push(k, v) { const a = HIST[k]; a.push(v == null ? 0 : v); if (a.length > 60) a.shift(); }
 
 /* ---------------- the live rate of the request in flight ----------------
@@ -554,15 +557,21 @@ function render(props, st, health, m, hw, requests) {
 
   /* recent requests */
   const body = $("#req-body");
+  // the same labels Strata uses: the engine's own words, readable
+  const FINISH = { stop: ["", "Done"], tool_calls: ["", "Tool calls"], length: ["", "Max tokens"],
+                   cancel: ["st-badge--queued", "Stopped"], cancelled: ["st-badge--queued", "Stopped"],
+                   disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"] };
   if (!requests.length) {
     body.innerHTML = `<tr><td colspan="9" class="muted">No requests yet</td></tr>`;
   } else {
-    body.innerHTML = requests.slice(0, 12).map((r) => {
+    // the engine keeps 500 of them; the table shows the last 12 unless asked for all
+    body.innerHTML = requests.slice(0, REQ_ALL ? requests.length : 12).map((r) => {
       const t = new Date(r.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
       const ppv = r.read_ms > 0 ? (r.prompt - (r.cached || 0)) / (r.read_ms / 1000) : null;
       const tgv = r.write_ms > 0 ? r.written / (r.write_ms / 1000) : null;
       const dur = ((r.read_ms || 0) + (r.write_ms || 0)) / 1000;
-      return `<tr><td>${esc(t)}</td><td>${esc(r.finish || "")}</td><td class="num">${fmt(r.prompt)}</td>
+      const [cls, text] = FINISH[r.finish] || ["", r.finish || "–"];
+      return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span></td><td class="num">${fmt(r.prompt)}</td>
         <td class="num">${fmt(r.cached || 0)}</td><td class="num">${fmt(r.written)}</td>
         <td class="num">${ppv ? fmt(ppv) : "–"}</td><td class="num">${tgv ? fmt(tgv, 1) : "–"}</td>
         <td class="num">${r.hit == null ? "–" : fmt(r.hit * 100, 1) + "%"}</td>
@@ -570,6 +579,8 @@ function render(props, st, health, m, hw, requests) {
     }).join("");
   }
   $("#req-kept").textContent = requests.length ? `${requests.length} kept` : "";
+  $("#req-all").hidden = requests.length <= 12;
+  $("#req-all").textContent = REQ_ALL ? "Show less" : "Show all";
   lastReq = requests[0] || null;
   // The totals of the whole run, the way Strata writes them: how many requests, how many
   // prompt tokens were read (and how many came from the cache), how many were written, and
@@ -587,10 +598,17 @@ function render(props, st, health, m, hw, requests) {
     ? `Since ${since || "the start"}: ${fmt(total)} requests · ${fmt(read)} prompt tokens read${pSpeed ? ` at ${fmt(pSpeed)} tok/s` : ""} (${fmt(reused)} reused) · ${fmt(written)} written${oSpeed ? ` at ${fmt(oSpeed, 1)} tok/s` : ""}`
     : "";
 
-  /* the conversation cache */
+/* ---------------- the conversation cache ---------------- */
+  // Pyroclast has no count of slots: what it parks is bounded by memory (--park), and the
+  // oldest goes when the budget is full. So the number that matters is how many
+  // conversations fit in the budget - an estimate from the ones parked now.
   const parked = st.parked || 0, parkBytes = st.parked_bytes || 0, parkBudget = st.park_budget || 0;
   const pctOf = (a, b) => (b ? Math.min(100, (100 * a) / b) : 0);
-  $("#cc-slots-text").textContent = `${fmt(parked)} parked`;
+  const perConv = parked > 0 ? parkBytes / parked : 0;
+  const maxFit = perConv > 0 ? Math.floor(parkBudget / perConv) : null;
+  $("#cc-slots-text").textContent = parked > 0
+    ? `${fmt(parked)} parked${maxFit ? ` of about ${fmt(maxFit)} the budget holds` : ""}`
+    : "none parked yet";
   $("#cc-slots-bar").style.width = parkBudget ? `${pctOf(parkBytes, parkBudget)}%` : "0%";
   $("#cc-mem-text").textContent = `${gb(parkBytes)} / ${gb(parkBudget)} GB`;
   $("#cc-mem-bar").style.width = `${pctOf(parkBytes, parkBudget)}%`;
@@ -605,6 +623,7 @@ function render(props, st, health, m, hw, requests) {
     ["Reused since start", cachedTotal ? `${fmt(cachedTotal)} tokens${promptTotal ? ` (${fmt((100 * cachedTotal) / promptTotal)}% of all prompt tokens)` : ""}` : null],
     ["Prompt tokens read", `${fmt(readTotal)} read · ${fmt(cachedTotal)} reused`],
     ["Parked now", `${fmt(parked)} conversation${parked === 1 ? "" : "s"} · ${gb(parkBytes)} GB in RAM`],
+    ["How many fit", maxFit ? `about ${fmt(maxFit)} of this size · the budget holds them, the oldest goes first` : "the budget is the limit; how many fit depends on their length"],
     ["Park budget", `${gb(parkBudget)} GB (--park)`],
   ]);
   $("#cc-note").textContent = "The engine keeps the last conversation's state, so a follow-up reads only what is new. "
@@ -681,6 +700,9 @@ $("#apisend").addEventListener("click", async () => {
       + `<pre>${esc(pretty)}</pre>`;
   } catch (er) { out.textContent = String(er); }
 });
+
+// the request table: the last 12, or every one the engine keeps
+$("#req-all").addEventListener("click", () => { REQ_ALL = !REQ_ALL; poll(); });
 
 /* ---------------- config ---------------- */
 let CFG = [];

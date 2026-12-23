@@ -221,10 +221,12 @@ impl Server {
                 let mb_s = if secs > 0.0 { (s.cold - before.cold) as f64 * bytes / secs / 1e6 } else { 0.0 };
                 self.shared.pcie_mb_s.store(mb_s.to_bits(), Relaxed);
             }
+            // a request that was stopped is not one that ran into the limit
+            let finish = if job.cancel.load(SeqCst) { "cancelled" } else { finish };
             let row = format!("{{\"time\":{:.3},\"finish\":\"{finish}\",\"prompt\":{},\"cached\":{cached},\"written\":{n},\"read_ms\":{:.1},\"write_ms\":{:.1},\"hit\":{}}}",
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0), r.prompt, r.read_ms, r.write_ms,
                 hit.map_or("null".to_string(), |h| format!("{h:.4}")));
-            { let mut q = self.shared.reqs.lock().unwrap(); q.push_back(row); while q.len() > 50 { q.pop_front(); } }
+            { let mut q = self.shared.reqs.lock().unwrap(); q.push_back(row); while q.len() > 500 { q.pop_front(); } }
             self.shared.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
             self.shared.pp_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
             self.shared.tg_tokens.fetch_add(r.written as u64, Relaxed); // together with their time, or a rate made of both would jump
