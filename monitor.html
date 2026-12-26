@@ -79,6 +79,7 @@
       <input class="st-input" id="api-key" type="password" autocomplete="off" placeholder="Only needed if the server has a key">
       <button class="st-btn st-btn--primary" id="key-go">Connect</button>
       <button class="st-btn st-btn--secondary" id="key-clear">Clear</button>
+      <span class="muted small">the key stays in this browser, so you are not asked for it again; Clear forgets it</span>
       <span class="muted small">This server requires a key for every call.</span>
     </div>
 
@@ -226,7 +227,7 @@
 <script>
 const $ = (s) => document.querySelector(s);
 const KEYSTORE = "pyroclast.key";
-let apiKey = sessionStorage.getItem(KEYSTORE) || "";
+let apiKey = localStorage.getItem(KEYSTORE) || "";
 let abortCtl = null;
 
 function headers() { return apiKey ? { Authorization: "Bearer " + apiKey } : {}; }
@@ -273,11 +274,11 @@ document.querySelectorAll(".st-tab").forEach((b) => b.addEventListener("click", 
 $("#api-key").value = apiKey;
 $("#key-go").addEventListener("click", () => {
   apiKey = $("#api-key").value.trim();
-  if (apiKey) sessionStorage.setItem(KEYSTORE, apiKey); else sessionStorage.removeItem(KEYSTORE);
+  if (apiKey) localStorage.setItem(KEYSTORE, apiKey); else localStorage.removeItem(KEYSTORE);
   poll();
 });
 $("#key-clear").addEventListener("click", () => {
-  apiKey = ""; $("#api-key").value = ""; sessionStorage.removeItem(KEYSTORE); poll();
+  apiKey = ""; $("#api-key").value = ""; localStorage.removeItem(KEYSTORE); poll();
 });
 
 /* ---------------- the eight metric cards ---------------- */
