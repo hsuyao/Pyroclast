@@ -28,6 +28,10 @@ pub enum Value { Int(i64), Float(f64), Str(Vec<u8>), Strs(Vec<Vec<u8>>), Ints(Ve
 pub struct Tensor { pub name: String, pub ty: u32, pub dims: Vec<usize>, pub file: usize, pub off: u64 }
 pub const F32: u32 = 0;
 pub const F16: u32 = 1;
+pub const Q5_0: u32 = 6; // 32 weights: an f16 scale, the fifth bits, then 4 bits each
+pub const Q2_K: u32 = 10;
+pub const Q3_K: u32 = 11;
+pub const IQ1_S: u32 = 19;
 pub const Q4_0: u32 = 2;
 pub const Q4_1: u32 = 3;
 pub const Q5_1: u32 = 7; // 32 weights: an f16 scale, an f16 to add, the fifth bits, then 4 bits each
@@ -119,6 +123,37 @@ impl Rd<'_> {
 }
 
 /// One GGUF v3 file only, without the other parts of a split model: the file, its metadata, its tensors.
+fn open_part(path: &Path, whole: Option<u64>) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> {
+    let f = open_raw(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = match whole { Some(n) => n, None => f.metadata().map_err(|e| e.to_string())?.len() };
+    let mut r = Rd::new(&f);
+    if r.bytes(4)? != b"GGUF" || r.u32()? != 3 { return Err(format!("{}: not a GGUF v3 file", path.display())); }
+    let (nt, nk) = (r.u64()?, r.u64()?);
+    let mut meta = HashMap::new();
+    for _ in 0..nk {
+        let k = String::from_utf8_lossy(&r.str()?).into_owned();
+        let t = r.u32()?;
+        let v = r.value(t)?;
+        meta.entry(k).or_insert(v);
+    }
+    let mut tensors = vec![];
+    for _ in 0..nt {
+        let name = String::from_utf8_lossy(&r.str()?).into_owned();
+        let nd = r.u32()?;
+        let mut dims = (0..nd).map(|_| r.u64().map(|x| x as usize)).collect::<Result<Vec<_>, _>>()?;
+        while dims.len() > 2 && dims.last() == Some(&1) { dims.pop(); } // some programs always write four sizes: [128, 160003584, 1, 1]
+        let (ty, off) = (r.u32()?, r.u64()?);
+        tensors.push(Tensor { name, ty, dims, file: 0, off });
+    }
+    let base = r.position().next_multiple_of(32);
+    for t in &mut tensors {
+        t.off += base;
+        // a type that is not supported gets its message from whoever needs the tensor
+        if t.try_bytes_of(t.count()).is_some_and(|n| t.off + n as u64 > size) { return Err(format!("{}: {} is cut off (incomplete download?)", path.display(), t.name)); }
+    }
+    Ok((f, meta, tensors))
+}
+
 fn open_one(path: &Path) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> {
     let f = open_raw(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let size = f.metadata().map_err(|e| e.to_string())?.len();
@@ -196,11 +231,14 @@ fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 impl Gguf {
-    pub fn open(path: &Path) -> Result<Gguf, String> {
-        let list = shards(path)?;
-        let mut g = Gguf { meta: HashMap::new(), tensors: HashMap::new(), files: vec![], paths: list.clone(), dir: list[0].parent().unwrap().into() };
-        for (fi, p) in list.iter().enumerate() {
-            let (f, meta, tensors) = open_one(p)?;
+    /// A model of which only the beginnings of its files are here: the page judges a model from
+    /// its header alone, without loading 46 GiB. The whole file's size rides along for the display.
+    pub fn beginnings(list: Vec<(PathBuf, u64)>) -> Result<Gguf, String> { Gguf::of(list.into_iter().map(|(p, n)| (p, Some(n))).collect()) }
+    fn of(list: Vec<(PathBuf, Option<u64>)>) -> Result<Gguf, String> {
+        let first = list.first().ok_or("no file")?;
+        let mut g = Gguf { meta: HashMap::new(), tensors: HashMap::new(), files: vec![], paths: list.iter().map(|p| p.0.clone()).collect(), dir: first.0.parent().unwrap().into() };
+        for (fi, (p, whole)) in list.iter().enumerate() {
+            let (f, meta, tensors) = open_part(p, *whole)?;
             for (k, v) in meta { g.meta.entry(k).or_insert(v); }
             for mut t in tensors {
                 t.file = fi;
@@ -210,6 +248,7 @@ impl Gguf {
         }
         Ok(g)
     }
+    pub fn open(path: &Path) -> Result<Gguf, String> { Gguf::of(shards(path)?.into_iter().map(|p| (p, None)).collect()) }
 
     /// A draft model given a file or a folder, which may be the folder of the model itself.
     pub fn open_draft(path: &Path) -> Result<Gguf, String> {
@@ -446,4 +485,22 @@ mod tests {
         assert!(g.tensor("per_layer_token_embd.weight").is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+pub fn is_more_table(ty: u32) -> bool { matches!(ty, Q4_0 | Q4_1 | Q5_0 | Q5_1 | F16) }
+pub fn is_k_table(ty: u32) -> bool { matches!(ty, Q2_K | Q3_K | Q4_K | Q5_K | Q6_K) }
+
+pub fn is_table_name(name: &str) -> bool { name.to_lowercase().contains("ngram") }
+
+pub fn draft_near(dir: &Path, is: impl Fn(&str) -> bool, fits: impl Fn(&Gguf) -> bool) -> Option<PathBuf> {
+    let list = |d: &Path| -> Vec<PathBuf> { let mut v: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path()).collect(); v.sort(); v };
+    let drafts = |d: &Path| -> Vec<PathBuf> { list(d).into_iter().filter(|p| { let n = name_of(p); n.ends_with(".gguf") && is(&n) }).collect() };
+    if let Some(p) = drafts(dir).into_iter().next() { return Some(p); }
+    let models = dir.ancestors().skip(1).take(3).find(|d| name_of(d).eq_ignore_ascii_case("models")).or(dir.parent())?;
+    let folders: Vec<PathBuf> = list(models).into_iter().filter(|p| p.is_dir()).flat_map(|d| { let inner: Vec<PathBuf> = list(&d).into_iter().filter(|p| p.is_dir()).collect(); std::iter::once(d).chain(inner) }).collect();
+    // the folder whose name begins most like this one's comes first
+    let mine = dir.strip_prefix(models).map_or(String::new(), |p| p.to_string_lossy().to_lowercase());
+    let alike = |d: &Path| d.strip_prefix(models).map_or(0, |p| p.to_string_lossy().to_lowercase().chars().zip(mine.chars()).take_while(|(a, b)| a == b).count());
+    let mut found: Vec<(usize, PathBuf)> = folders.iter().flat_map(|d| { let n = alike(d); drafts(d).into_iter().map(move |p| (n, p)) }).collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|f| f.1).find(|p| Gguf::open(p).is_ok_and(|g| fits(&g)))
 }

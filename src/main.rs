@@ -18,6 +18,7 @@ mod flash;
 mod responses;
 mod rows;
 mod run;
+mod ui;
 mod server;
 mod source;
 mod store;
@@ -36,6 +37,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimmer 1.5 30B on this PC, with one Radeon (RDNA 2, 3 or 4)
 
   pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
+  pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser: start and stop models, settings, chat (also without the word ui)
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
                   [--bind ADDR]                                      address to listen on (default 127.0.0.1: this PC only; 0.0.0.0: the network)
@@ -184,6 +186,12 @@ fn table_on_disk(a: &Args, g: &gguf::Gguf, draft: bool, vram: usize) -> Result<O
 
 /// --ple: Qwen4's n-gram table from a file of its own, with its scale if it has one.
 fn other_table(g: &mut gguf::Gguf, file: &str) -> Result<(), String> { g.adopt(std::path::Path::new(file), "per_layer_token_embd.weight", "per_layer_token_embd.scale") }
+
+fn table_fits(g: &gguf::Gguf) -> bool {
+    let deepseek = matches!(g.meta.get("general.architecture"), Some(gguf::Value::Str(s)) if s == b"deepseek41");
+    let qwen = matches!(g.meta.get("general.architecture"), Some(gguf::Value::Str(s)) if s == b"qwen4exp");
+    g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty) || (qwen || deepseek) && gguf::is_more_table(t.ty) || deepseek && gguf::is_k_table(t.ty))
+}
 
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
@@ -669,6 +677,7 @@ fn main() {
         Some("probe") => gpu_wanted(&a).and_then(probe::run),
         Some("chat") => chat(&a),
         Some("serve") => serve(&a),
+        Some("ui") => ui::run(&a),
         Some("prompt") => {
             let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;
             for f in &a.pos[1..] {
@@ -710,6 +719,7 @@ fn main() {
             println!("{}", v.join(","));
             Ok(())
         }
+        None => ui::run(&a),
         _ => Err(USAGE.into()),
     });
     if let Err(e) = r { eprintln!("{e}"); std::process::exit(1); }

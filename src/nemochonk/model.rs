@@ -194,6 +194,18 @@ fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, embed: *
 }
 
 impl Model {
+    /// Whether the model in this header is one this program can run, without building the load plan.
+    pub fn fits(g: &Gguf) -> Result<(), String> {
+        match g.meta.get("general.architecture") {
+            Some(gguf::Value::Str(s)) if s == b"nemochonk" => {}
+            a => return Err(format!("Pyroclast only runs the nemochonk architecture, this file is {a:?}")),
+        }
+        for (k, want) in [("embedding_length", H), ("expert_count", EXPERTS), ("expert_used_count", 10)] {
+            if g.int(&format!("nemochonk.{k}")).is_some_and(|v| v as usize != want) { return Err(format!("nemochonk.{k} is not {want}: only NemoChonk Nano 95B is supported")); }
+        }
+        Ok(())
+    }
+
     pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize) -> Result<Model, String> {
         match g.meta.get("general.architecture") {
             Some(gguf::Value::Str(s)) if s == b"nemochonk" => {}
