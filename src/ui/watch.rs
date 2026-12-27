@@ -12,11 +12,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
+/// The bearer token the engine wants, if it wants one. The same variable the engine reads, so the page needs no key of its own.
+pub fn auth() -> Option<String> { std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()).map(|k| format!("Authorization: Bearer {k}\r\n")) }
+
 /// GET on this PC. None if nobody answers in time.
 pub fn ask(port: u16, path: &str) -> Option<String> {
     let mut s = connect(port)?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    let auth = auth().unwrap_or_default();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n").as_bytes()).ok()?;
     let mut b = vec![];
     let _ = s.take(1 << 20).read_to_end(&mut b);
     let text = String::from_utf8_lossy(&b);

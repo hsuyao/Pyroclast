@@ -329,7 +329,8 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
 /// Hands a chat request to the engine and its answer back as it comes. If the page goes away, so does the request.
 fn relay(s: &mut TcpStream, body: &[u8], port: u16) -> std::io::Result<()> {
     let Some(mut e) = watch::connect(port) else { return reply(s, 503, "application/json", "{\"error\":\"No model is running.\"}", false) };
-    e.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes())?;
+    let auth = watch::auth().unwrap_or_default();
+    e.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes())?;
     e.write_all(body)?;
     e.set_read_timeout(Some(Duration::from_millis(250)))?;
     let mut b = [0u8; 16 << 10];
