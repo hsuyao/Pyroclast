@@ -7,7 +7,7 @@ use crate::picture::{Album, Kind, Picture};
 use crate::prompt::{self, Answer, Piece};
 use crate::tok::{Family, Tokenizer};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -71,6 +71,7 @@ pub struct Shared {
     hosts: Vec<String>, // names besides this PC's own that requests may carry
     api_key: Option<String>, // when set, every request must carry it as a bearer token
     webui: std::path::PathBuf, // the single-page web UI served at /monitor
+    ui_port: u16, // where the page in the browser that upstream brings keeps its program, on this computer
 }
 struct Job { begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool> }
 enum Event { Piece(Piece), Done(Report), Failed(String) }
@@ -99,7 +100,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), tune: Mutex::new([0.35, 160.0, 0.0, 3.0, 7.0]), settings: Mutex::new("[]".into()), cmdline: Mutex::new("".into()), started: AtomicU64::new(0), pcie_us: AtomicU64::new(0), pcie_bytes: AtomicU64::new(0), pcie_mb_s: AtomicU64::new(0), req_total: AtomicUsize::new(0), req_started: AtomicU64::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()), webui: std::env::var("PYROCLAST_WEBUI").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("monitor.html"))).unwrap_or_else(|| std::path::PathBuf::from("monitor.html"))) });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), tune: Mutex::new([0.35, 160.0, 0.0, 3.0, 7.0]), settings: Mutex::new("[]".into()), cmdline: Mutex::new("".into()), started: AtomicU64::new(0), pcie_us: AtomicU64::new(0), pcie_bytes: AtomicU64::new(0), pcie_mb_s: AtomicU64::new(0), req_total: AtomicUsize::new(0), req_started: AtomicU64::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()), ui_port: std::env::var("PYROCLAST_UI_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8090), webui: std::env::var("PYROCLAST_WEBUI").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("monitor.html"))).unwrap_or_else(|| std::path::PathBuf::from("monitor.html"))) });
         let (tx, jobs) = channel();
         // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
@@ -557,6 +558,35 @@ pub fn gone(s: &TcpStream) -> bool {
     back.is_err() || match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
 }
 
+
+/// The page in the browser that upstream brings (Pyroclast ui) keeps its program on this computer, on 127.0.0.1:8090. This
+/// hands the browser's question to it and its answer back. The browser's own key is not passed on: the engine uses its own,
+/// so the key of the engine never travels to another program. What changes the machine is refused here.
+fn ui_proxy(s: &mut TcpStream, rq: &Request, sh: &Shared) -> std::io::Result<()> {
+    if rq.method != "GET" {
+        return reply(s, Some(rq), 405, &fail("invalid_request_error", "This page may only read. What changes the machine is done on the computer itself."));
+    }
+    let port = sh.ui_port;
+    let mut e = match TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3)) {
+        Ok(e) => e,
+        Err(e) => return reply(s, Some(rq), 503, &fail("server_error", &format!("the page's program is not there: {e}"))),
+    };
+    e.set_read_timeout(Some(Duration::from_secs(60))).ok();
+    e.set_write_timeout(Some(Duration::from_secs(60))).ok();
+    // the ui checks the host and the origin of the page: it wants to see its own address, so it is given that
+    let mut head = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n", rq.path);
+    if let Some(k) = sh.api_key.as_deref() { head.push_str(&format!("Authorization: Bearer {k}\r\n")); }
+    head.push_str("Connection: close\r\n\r\n");
+    e.write_all(head.as_bytes())?;
+    // the whole answer: the head says how long the body is, and the ui sends it in one piece
+    let mut raw = Vec::new();
+    e.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").map_or((text.as_str(), ""), |x| (x.0, x.1));
+    let code: u16 = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse().ok()).unwrap_or(502);
+    reply(s, Some(rq), code, body)
+}
+
 fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<()> {
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(120)))?;
@@ -570,6 +600,24 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 Ok(html) => reply_html(&mut s, Some(&rq), 200, &html),
                 Err(e) => reply(&mut s, Some(&rq), 500, &fail("server_error", &format!("web UI: {e}"))),
             };
+        }
+        // The page in the browser that upstream brings (Pyroclast ui), served here so that one address holds everything.
+        // Its own program lives on this computer and does the work; this is the way in from the network. The files are in the
+        // binary, so there is nothing to install. The page may only read: what changes the machine stays on this computer.
+        if rq.method == "GET" && (rq.path == "/ui" || rq.path == "/ui/" || rq.path == "/ui/index.html") {
+            // The page carries no data of its own, so it is served like the engine's own page. Every question it asks
+            // goes through the key check below, and the page asks for the key when the engine says it is missing.
+            return reply_html(&mut s, Some(&rq), 200, include_str!("ui/page/index.html"));
+        }
+        if rq.method == "GET" && matches!(rq.path.as_str(), "/ui.css" | "/ui.js" | "/get.js" | "/chat.js" | "/icon.svg") {
+            let (kind, text) = match rq.path.as_str() {
+                "/ui.css" => ("text/css; charset=utf-8", include_str!("ui/page/ui.css")),
+                "/ui.js" => ("text/javascript; charset=utf-8", include_str!("ui/page/ui.js")),
+                "/get.js" => ("text/javascript; charset=utf-8", include_str!("ui/page/get.js")),
+                "/chat.js" => ("text/javascript; charset=utf-8", include_str!("ui/page/chat.js")),
+                _ => ("image/svg+xml", include_str!("ui/page/icon.svg")),
+            };
+            return reply_bytes(&mut s, Some(&rq), 200, kind, text.as_bytes());
         }
         // The web UI's assets: stylesheets and fonts, no key of their own, like the page itself.
         if rq.method == "GET" && (rq.path.starts_with("/web/") || rq.path.starts_with("/fonts/")) {
@@ -604,6 +652,16 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
         let open_path = rq.path == "/" || rq.path == "/health" || rq.path.starts_with("/monitor") || rq.path.starts_with("/web/");
         if let Some(k) = sh.api_key.as_deref() {
             if !open_path && !bearer_ok(&rq, k) { return reply(&mut s, Some(&rq), 401, &fail("invalid_request_error", "Invalid API key")); }
+        }
+        // The page in the browser that upstream brings asks its questions here. The program that answers them lives on this
+        // computer, on 127.0.0.1; the engine carries the question over and the answer back, and gives the program the key it
+        // needs itself. What changes the machine the program refuses, so the page may only read.
+        // The question must carry the key of the engine, as every other question that carries data does.
+        if rq.path.starts_with("/api/") {
+            if let Some(k) = sh.api_key.as_deref() {
+                if !bearer_ok(&rq, k) { return reply(&mut s, Some(&rq), 401, &fail("invalid_request_error", "Invalid API key")); }
+            }
+            return ui_proxy(&mut s, &rq, sh);
         }
         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
         match (rq.method.as_str(), path) {

@@ -17,8 +17,15 @@
   <canvas id="field" aria-hidden="true"></canvas>
 </header>
 <nav aria-label="Pages">
-  <a href="#status">Status</a><a href="#chat">Chat</a><a href="#models">Models</a><a href="#get">Get models</a><a href="#settings">Settings</a><a href="#setup">Setup</a>
+  <a href="#status">Status</a><a href="/monitor" title="The engine's own page">Engine</a><a href="#chat">Chat</a><a href="#models">Models</a><a href="#get">Get models</a><a href="#settings">Settings</a><a href="#setup">Setup</a>
 </nav>
+<form id="keybar" hidden>
+  <label for="api-key">API key</label>
+  <input id="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="The key of this engine">
+  <button type="submit">Use</button>
+  <button type="button" id="key-clear">Clear</button>
+  <span class="dim">The key is kept in this browser, as on the engine's page.</span>
+</form>
 <p id="strip" hidden><span class="lamp"></span><span id="strip-name"></span><span id="strip-read"></span><span id="strip-write"></span></p>
 <p id="message" role="alert" hidden><span></span><button type="button" class="small">Close</button></p>
 

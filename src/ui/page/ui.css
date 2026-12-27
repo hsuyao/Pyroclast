@@ -430,3 +430,10 @@ footer { font: 13px/1.5 var(--mono); }
   .bubble, .said.user .given { max-width: 94%; }
   .begins { grid-template-columns: 1fr; }
 }
+
+/* the bar for the API key: it appears when the engine says the key is missing */
+#keybar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; padding: .6rem 1rem; border-bottom: 1px solid var(--line, #333); background: var(--panel, #1b1b1b); }
+#keybar[hidden] { display: none; }
+#keybar label { font-weight: 600; }
+#keybar input { flex: 1 1 18rem; min-width: 12rem; padding: .45rem .6rem; border: 1px solid var(--line, #444); border-radius: .4rem; background: var(--bg, #111); color: inherit; font: inherit; }
+#keybar .dim { opacity: .7; font-size: .85rem; }

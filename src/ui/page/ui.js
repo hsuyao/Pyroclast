@@ -15,13 +15,44 @@ const MONO = getComputedStyle(document.documentElement).getPropertyValue("--mono
 let state = null, models = [], scanning = false, folders = [], options = null;
 
 // ---------------------------------------------------------------- questions to the program
-async function get(path) { const r = await fetch(path); if (!r.ok) throw new Error(await r.text()); return r.json(); }
+// The engine wants an API key. It is kept in this browser, as on the engine's own page, and sent with every question.
+const KEYSTORE = "pyroclast.key";
+const bearer = () => { const k = localStorage.getItem(KEYSTORE); return k ? { Authorization: "Bearer " + k } : {}; };
+async function get(path) { const r = await fetch(path, { headers: bearer() }); if (r.status === 401) needKey(); if (!r.ok) throw new Error(await r.text()); return r.json(); }
 async function post(path, body) {
-  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  const r = await fetch(path, { method: "POST", headers: { ...bearer(), "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
   const j = await r.json().catch(() => ({}));
+  if (r.status === 401) needKey();
   if (!r.ok) throw new Error(j.error || `It did not work (${r.status}).`);
   return j;
 }
+
+// ---------------------------------------------------------------- the key
+// The engine wants an API key. When a question comes back with 401, the bar appears and asks for it.
+function needKey() {
+  const bar = document.getElementById("keybar");
+  if (bar) { bar.hidden = false; document.getElementById("api-key")?.focus(); }
+}
+function bindKey() {
+  const bar = document.getElementById("keybar");
+  const field = document.getElementById("api-key");
+  if (!bar || !field) return;
+  const saved = localStorage.getItem(KEYSTORE);
+  if (saved) { field.value = saved; bar.hidden = true; }
+  bar.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const k = field.value.trim();
+    if (k) localStorage.setItem(KEYSTORE, k); else localStorage.removeItem(KEYSTORE);
+    bar.hidden = true;
+    location.reload();
+  });
+  document.getElementById("key-clear")?.addEventListener("click", () => {
+    localStorage.removeItem(KEYSTORE);
+    field.value = "";
+    bar.hidden = false;
+  });
+}
+
 function complain(text) { put($("message").firstElementChild, text); show($("message"), !!text); }
 $("message").lastElementChild.onclick = () => complain("");
 const GONE = "Pyroclast's page program does not answer. Was its window closed? Start it again with: pyroclast ui";
@@ -574,6 +605,7 @@ addEventListener("pagehide", () => navigator.sendBeacon("/api/closed"));
 // chat.js comes after this file, so everything begins when both are there
 addEventListener("DOMContentLoaded", () => {
   lay();
+  bindKey();
   turn();
   if (page !== "models" && page !== "settings") loadModels();
   run();

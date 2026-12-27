@@ -42,6 +42,8 @@ struct Scan { busy: bool, folders: Vec<PathBuf>, list: Vec<models::Found> }
 
 pub struct Ui {
     port: u16,
+    /// When the engine serves this page, it may only read: the engine refuses what changes the machine.
+    readonly: bool,
     engine: Vec<u16>,
     /// The folder of pyroclast.ps1 and pyroclast.sh, with settings.json and logs.
     root: PathBuf,
@@ -64,6 +66,7 @@ pub struct Ui {
 pub fn run(a: &crate::Args) -> Result<(), String> {
     let port: u16 = a.num("port", PORT)?;
     let engine = match a.str("engine-port") { None => PORTS.to_vec(), Some(p) => p.split(',').map(|p| p.trim().parse().map_err(|_| format!("--engine-port: '{p}' is not a port"))).collect::<Result<_, _>>()? };
+    let readonly = std::env::var("PYROCLAST_UI_READONLY").is_ok_and(|v| !v.is_empty() && v != "0");
     let browser = match a.str("browser").unwrap_or("on") { "on" => true, "off" => false, x => return Err(format!("--browser {x}: it is on or off")) };
     // a script started an engine and wants it to be seen: no second page beside an open one, no window, and this program ends when it is not needed
     let aside = match a.str("aside").unwrap_or("off") { "on" => true, "off" => false, x => return Err(format!("--aside {x}: it is on or off")) };
@@ -84,7 +87,7 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
     let root = exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf();
     let (kept, link) = (Kept::load(&root), connect::Link::load(&root));
     let (tx, rx) = channel();
-    let ui = Arc::new(Ui { port, engine, root, extra, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link) });
+    let ui = Arc::new(Ui { port, engine, readonly, root, extra, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link) });
     ui.jobs.load(&ui.root);
     let go = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|e| e.to_string());
     let u = ui.clone(); go("keeper", Box::new(move || keeper::run(&u, rx)))?;
@@ -270,6 +273,10 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
 fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<String, String>> {
     let sent = || std::str::from_utf8(body).map_err(|e| e.to_string()).and_then(J::parse);
     let done = |r: Result<(), String>| r.map(|_| "{}".to_string());
+    // When the engine serves the page, it may only read. What changes the machine stays with the page on this computer.
+    if ui.readonly && matches!(method, "POST" | "PUT" | "DELETE") {
+        return Some(Err("This page may only read. On the computer itself the page can do this.".into()));
+    }
     Some(match (method, path) {
         ("GET", "/api/state") => Ok(watch::state(ui)),
         ("POST", "/api/closed") => { *ui.asked.lock().unwrap() = None; Ok("{}".into()) }
