@@ -77,10 +77,11 @@ pub struct Shared {
     ports: Vec<u16>,
     open: AtomicBool,        // whether devices other than this PC may use the server
     lan: Option<Mutex<Vec<Door>>>, // the doors to the network, which the page opens and closes; None: --bind has decided
+    api_key: Option<String>, // when set, every request that carries data must present it as a bearer token
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool) -> Shared {
-        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default) }
+        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()) }
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -444,7 +445,7 @@ fn clock() -> String { let s = now() as u64; format!("{:02}:{:02}:{:02}Z", s / 3
 
 // ---------------------------------------------------------------- HTTP
 pub struct Request { pub method: String, pub path: String, /// what follows the question mark
-    pub query: String, pub origin: Option<String>, pub host: String, pub keep: bool, pub body: Vec<u8> }
+    pub query: String, pub origin: Option<String>, pub host: String, pub keep: bool, pub body: Vec<u8>, pub auth: Option<String> }
 
 fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     let mut b = vec![];
@@ -460,7 +461,7 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Requ
     let mut w = first.split(' ');
     let (method, at) = (w.next().unwrap_or("").to_string(), w.next().unwrap_or(""));
     let (path, query) = at.split_once('?').map_or((at.to_string(), String::new()), |x| (x.0.into(), x.1.into()));
-    let mut q = Request { method, path, query, origin: None, host: String::new(), keep: !first.ends_with("HTTP/1.0"), body: vec![] };
+    let mut q = Request { method, path, query, origin: None, host: String::new(), keep: !first.ends_with("HTTP/1.0"), body: vec![], auth: None };
     let (mut len, mut go_on) = (0usize, false);
     loop {
         let l = line(r, &mut left)?;
@@ -468,6 +469,7 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Requ
         let Some((k, v)) = l.split_once(':') else { return Ok(Err((400, "bad header"))) };
         let v = v.trim();
         match k.to_ascii_lowercase().as_str() {
+            "authorization" => q.auth = Some(v.to_string()),
             "content-length" => match v.parse() { Ok(n) => len = n, Err(_) => return Ok(Err((400, "bad Content-Length"))) },
             "transfer-encoding" => return Ok(Err((411, "send the body with a Content-Length"))),
             "connection" => if v.eq_ignore_ascii_case("close") { q.keep = false; },
@@ -570,6 +572,18 @@ fn local_peer(s: &TcpStream) -> bool {
     peer.ip().is_loopback() || peer.ip() == local.ip()
 }
 
+/// Whether the request carries the expected bearer token. Constant-time compare, no crates.
+fn bearer_ok(rq: &Request, expected: &str) -> bool {
+    let Some(v) = rq.auth.as_deref() else { return false };
+    let v = v.trim();
+    let Some(tok) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")) else { return false };
+    let a = tok.trim().as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() { return false; }
+    let mut diff = 0u8;
+    for i in 0..a.len() { diff |= a[i] ^ b[i]; }
+    diff == 0
+}
 fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Result<()> {
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(120)))?;
@@ -580,6 +594,12 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
         let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
         if !local && !sh.open.load(SeqCst) { return reply(&mut s, None, 403, &fail("forbidden", "LAN access is off. Turn it on in Pyroclast on this PC.")); }
         if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
+        // The key of 0.5.10, back in place: / and /health carry no data (the page asks for the key itself, and the health
+        // check is the liveness contract that llama-swap polls while the model loads); everything else must present the key.
+        let open_path = rq.path == "/" || rq.path == "/health";
+        if let Some(k) = sh.api_key.as_deref() {
+            if !open_path && !bearer_ok(&rq, k) { return reply(&mut s, Some(&rq), 401, &fail("invalid_request_error", "Invalid API key")); }
+        }
         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
         match (rq.method.as_str(), path) {
             ("OPTIONS", _) => reply(&mut s, Some(&rq), 204, "")?,
