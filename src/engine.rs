@@ -2176,7 +2176,18 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 self.flush();
                 if !calculated { calculated = true; self.cpu_share(t, lay, &cold, &start, &tasks); }
                 let t = Instant::now();
-                while part.iter().any(|&e| !self.m.store.has(lay + e)) { ssd.pump(c, &self.m.store, &svc.fetch, lay); self.drive(t); }
+                while part.iter().any(|&e| !self.m.store.has(lay + e)) {
+                    // Upstream's fix of 2026-12-28 (ee96ec6, "Chunk wait: ask again for experts that lost their place
+                    // during the layer"): an expert classified at the start of the layer may have lost its place since
+                    // (making room evicts RAM experts). It is then in no list pump() asks from, and nothing would ever
+                    // fetch it - the wait above would spin for ever. Put it back in wait.
+                    for &e in part.iter() {
+                        let e = lay + e;
+                        if !self.m.store.has(e) && !self.m.store.coming(e) && !ssd.wait.contains(&e) { ssd.wait.push_back(e); }
+                    }
+                    ssd.pump(c, &self.m.store, &svc.fetch, lay);
+                    self.drive(t);
+                }
             }
             for (j, &e) in part.iter().enumerate() { c.staged[h][j] = (lay + e) as i32; }
             if i >= sent {
